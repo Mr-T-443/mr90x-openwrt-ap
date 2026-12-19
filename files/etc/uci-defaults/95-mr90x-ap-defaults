@@ -1,0 +1,113 @@
+#!/bin/sh
+# First-boot defaults for Mercusys MR90X v1 (zero secrets baked in).
+# Sets hostname, IST timezone, NTP, Avahi mDNS, max-range radio defaults,
+# Dumb AP mode, ssid-qos startup, and LuCI Custom Commands.
+set -eu
+
+# 1. Hostname, timezone, and NTP
+if uci -q get system.@system[0] >/dev/null 2>&1; then
+	uci set system.@system[0].hostname='ap-mr90x'
+	uci set system.@system[0].timezone='IST-5:30'
+	uci set system.@system[0].zonename='Asia/Kolkata'
+	if uci -q get system.ntp >/dev/null 2>&1; then
+		uci set system.ntp.enabled='1'
+		uci set system.ntp.enable_server='0'
+		uci -q delete system.ntp.server || true
+		uci add_list system.ntp.server='192.168.1.1'
+		uci add_list system.ntp.server='time.cloudflare.com'
+		uci add_list system.ntp.server='time.nplindia.in'
+	fi
+	uci commit system
+fi
+
+# 2. Radio defaults (country IN, max range/compatibility; SSIDs/keys set locally)
+if uci -q get wireless.radio0 >/dev/null 2>&1; then
+	uci set wireless.radio0.country='IN'
+	uci set wireless.radio0.channel='1'
+	uci set wireless.radio0.htmode='HT20'
+	uci set wireless.radio0.txpower='27'
+	uci set wireless.radio0.legacy_rates='1'
+	uci set wireless.radio0.cell_density='0'
+fi
+if uci -q get wireless.radio1 >/dev/null 2>&1; then
+	uci set wireless.radio1.country='IN'
+	uci set wireless.radio1.channel='149'
+	uci set wireless.radio1.htmode='VHT40'
+	uci set wireless.radio1.txpower='28'
+	uci set wireless.radio1.legacy_rates='0'
+	uci set wireless.radio1.cell_density='0'
+fi
+uci commit wireless 2>/dev/null || true
+
+# 3. Avahi mDNS (mr90x.local over IPv4 & IPv6)
+if [ -f /etc/avahi/avahi-daemon.conf ]; then
+	sed -i 's/^#*host-name=.*/host-name=mr90x/' /etc/avahi/avahi-daemon.conf
+	sed -i 's/^#*use-ipv4=.*/use-ipv4=yes/' /etc/avahi/avahi-daemon.conf
+	sed -i 's/^#*use-ipv6=.*/use-ipv6=yes/' /etc/avahi/avahi-daemon.conf
+fi
+
+# 4. Default to Dumb AP / Switch mode (DHCPv4 + DHCPv6 client behind upstream router)
+if [ -x /root/mr90x-mode.sh ]; then
+	BR=""
+	for s in $(uci show network | sed -n 's/^network\.\([^.]*\)=device$/\1/p'); do
+		[ "$(uci -q get "network.${s}.name")" = "br-lan" ] && { BR="$s"; break; }
+	done
+	if [ -n "$BR" ]; then
+		uci -q delete "network.${BR}.ports" || true
+		for p in lan0 lan1 lan2 eth1; do
+			uci add_list "network.${BR}.ports=${p}"
+		done
+	fi
+	uci -q delete network.wan || true
+	uci -q delete network.wan6 || true
+	uci set network.lan.proto='dhcp'
+	uci set network.lan.hostname='mr90x'
+	uci -q delete network.lan.ipaddr || true
+	uci -q delete network.lan.ip6assign || true
+	uci set network.lan6='interface'
+	uci set network.lan6.proto='dhcpv6'
+	uci set network.lan6.device='@lan'
+	uci set network.lan6.reqaddress='try'
+	uci set network.lan6.reqprefix='no'
+	uci commit network
+	uci set dhcp.lan.ignore='1'
+	uci set dhcp.lan.dhcpv4='disabled'
+	uci set dhcp.lan.dhcpv6='disabled'
+	uci set dhcp.lan.ra='disabled'
+	uci set dhcp.lan.ndp='disabled'
+	uci -q delete dhcp.wan6 || true
+	uci commit dhcp
+	for svc in dnsmasq odhcpd firewall; do
+		[ -x "/etc/init.d/${svc}" ] && /etc/init.d/"$svc" disable >/dev/null 2>&1 || true
+	done
+fi
+
+# 5. LuCI Custom Commands (Dumb AP <-> Router)
+if [ -f /etc/config/luci ]; then
+	for sec in $(uci show luci 2>/dev/null | sed -n "s/^luci\.\([^.]*\)=command$/\1/p"); do
+		cmd=$(uci -q get "luci.${sec}.command" || true)
+		case "$cmd" in
+			*"/root/mr90x-mode.sh"*) uci -q delete "luci.${sec}" || true ;;
+		esac
+	done
+	S1=$(uci add luci command)
+	uci set "luci.${S1}.name=Dumb AP / Switch Mode"
+	uci set "luci.${S1}.command=/root/mr90x-mode.sh dumb"
+	uci set "luci.${S1}.public=0"
+	S2=$(uci add luci command)
+	uci set "luci.${S2}.name=Router Mode (IPv4 + IPv6)"
+	uci set "luci.${S2}.command=/root/mr90x-mode.sh router"
+	uci set "luci.${S2}.public=0"
+	uci commit luci
+fi
+
+# 6. Enable per-SSID 32 Mbit/s QoS service
+[ -x /etc/init.d/ssid-qos ] && /etc/init.d/ssid-qos enable >/dev/null 2>&1 || true
+
+# 7. Ensure Avahi starts cleanly after D-Bus
+if [ -x /etc/init.d/dbus ] && [ -x /etc/init.d/avahi-daemon ]; then
+	/etc/init.d/dbus enable >/dev/null 2>&1 || true
+	/etc/init.d/avahi-daemon enable >/dev/null 2>&1 || true
+fi
+
+exit 0

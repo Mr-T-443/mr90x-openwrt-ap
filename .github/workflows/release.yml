@@ -1,0 +1,161 @@
+name: Release MR90X AP OpenWrt Firmware
+
+on:
+  schedule:
+    # Check daily at 05:00 UTC (10:30 IST) for new official stable OpenWrt releases
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional OpenWrt version (e.g. 25.12.6). Leave empty to auto-detect latest stable.'
+        required: false
+        default: ''
+        type: string
+      force_rebuild:
+        description: 'Rebuild and update release assets even if the tag already exists'
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: 'Detect latest stable version only without building'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mr90x-ap-firmware-release
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    name: Detect Latest Stable OpenWrt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      target_version: ${{ steps.check.outputs.target_version }}
+      target_tag: ${{ steps.check.outputs.target_tag }}
+      release_exists: ${{ steps.check.outputs.release_exists }}
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run local checks
+        run: sh scripts/test.sh
+      - name: Check upstream stable OpenWrt releases
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VER: ${{ inputs.version }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+        run: |
+          ARGS=(--repo "${GITHUB_REPOSITORY}" --github-output "${GITHUB_OUTPUT}")
+          if [[ -n "${REQUESTED_VER}" ]]; then
+            ARGS+=(--version "${REQUESTED_VER}")
+          fi
+          if [[ "${FORCE_REBUILD}" == "true" ]]; then
+            ARGS+=(--force)
+          fi
+          bash scripts/check-openwrt-release.sh "${ARGS[@]}"
+
+  build:
+    name: Build Image (${{ needs.detect.outputs.target_tag }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    needs: detect
+    if: needs.detect.outputs.should_build == 'true' && inputs.dry_run != true
+    env:
+      VER: ${{ needs.detect.outputs.target_version }}
+      TAG: ${{ needs.detect.outputs.target_tag }}
+      TARGET: mediatek/filogic
+      PROFILE: mercusys_mr90x-v1-ubi
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ImageBuilder host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libncurses-dev zlib1g-dev gawk git gettext libssl-dev \
+            xsltproc rsync wget unzip python3 file zstd jq
+
+      - name: Download & verify official OpenWrt ImageBuilder
+        run: |
+          BASE_URL="https://downloads.openwrt.org/releases/${VER}/targets/${TARGET}"
+          IB_NAME="openwrt-imagebuilder-${VER}-mediatek-filogic.Linux-x86_64.tar.zst"
+          wget -q --show-progress "${BASE_URL}/sha256sums" -O "${RUNNER_TEMP}/sha256sums"
+          wget -q --show-progress "${BASE_URL}/${IB_NAME}" -O "${RUNNER_TEMP}/${IB_NAME}"
+          (cd "${RUNNER_TEMP}" && grep " \*${IB_NAME}$\| ${IB_NAME}$" sha256sums | sha256sum -c -)
+          tar --zstd -xf "${RUNNER_TEMP}/${IB_NAME}" -C "${RUNNER_TEMP}"
+          echo "IB_DIR=${RUNNER_TEMP}/openwrt-imagebuilder-${VER}-mediatek-filogic.Linux-x86_64" >> "$GITHUB_ENV"
+
+      - name: Stage overlay files with executable permissions
+        run: |
+          cp -a files "${RUNNER_TEMP}/rootfs-files"
+          chmod 755 \
+            "${RUNNER_TEMP}/rootfs-files/usr/sbin/ssid-qos.sh" \
+            "${RUNNER_TEMP}/rootfs-files/etc/init.d/ssid-qos" \
+            "${RUNNER_TEMP}/rootfs-files/etc/hotplug.d/net/99-ssid-qos" \
+            "${RUNNER_TEMP}/rootfs-files/root/mr90x-mode.sh" \
+            "${RUNNER_TEMP}/rootfs-files/etc/uci-defaults/95-mr90x-ap-defaults"
+          chmod 644 "${RUNNER_TEMP}/rootfs-files/etc/sysupgrade.conf"
+
+      - name: Build MR90X UBI firmware image
+        run: |
+          PACKAGES="$(grep -vE '^\s*(#|$)' config/packages.txt | tr '\n' ' ')"
+          echo "Baking packages: ${PACKAGES}"
+          make -C "${IB_DIR}" image \
+            PROFILE="${PROFILE}" \
+            PACKAGES="${PACKAGES}" \
+            FILES="${RUNNER_TEMP}/rootfs-files"
+
+      - name: Collect & checksum release assets
+        run: |
+          OUT="${RUNNER_TEMP}/release"
+          mkdir -p "${OUT}"
+          BIN_DIR="${IB_DIR}/bin/targets/${TARGET}"
+          cp -v "${BIN_DIR}"/*mercusys_mr90x-v1-ubi*.itb "${OUT}/"
+          cp -v "${BIN_DIR}"/*mercusys_mr90x-v1-ubi*.manifest "${OUT}/" 2>/dev/null || true
+          cp -v "${BIN_DIR}"/profiles.json "${OUT}/" 2>/dev/null || true
+          (cd "${OUT}" && sha256sum * > SHA256SUMS)
+          ls -lh "${OUT}"
+          cat "${OUT}/SHA256SUMS"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mr90x-ap-openwrt-${{ needs.detect.outputs.target_tag }}
+          path: ${{ runner.temp }}/release/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXISTS: ${{ needs.detect.outputs.release_exists }}
+        run: |
+          OUT="${RUNNER_TEMP}/release"
+          NOTES="${RUNNER_TEMP}/notes.md"
+          cat > "${NOTES}" <<EOF
+          ## Mercusys MR90X v1 (UBI) — Dumb AP + Optional Router (${TAG})
+
+          Built automatically from official OpenWrt **${VER}** ImageBuilder (\`${TARGET}\`, profile \`${PROFILE}\`).
+          Zero secrets baked in — configure Wi-Fi SSIDs/keys locally after flashing.
+
+          ### Included
+          - \`/root/mr90x-mode.sh\` (\`dumb\` default / \`router\`) + LuCI Custom Commands
+          - \`/usr/sbin/ssid-qos.sh\` (32 Mbit/s down / 32 Mbit/s up TBF+IFB for \`NoNet-2\`, \`iotNet\`, \`NoNet-5\`) + init/hotplug
+          - \`luci\`, \`luci-app-commands\`, \`luci-app-ttyd\`, \`luci-app-sqm\`, \`luci-app-attendedsysupgrade\`, \`avahi-dbus-daemon\`, \`tc-full\`, \`kmod-sched-cake\`, \`kmod-ifb\`, \`bash\`, \`curl\`, \`openssh-sftp-server\`
+
+          Verify checksums with \`sha256sum -c SHA256SUMS\` before upgrading.
+          EOF
+          if [[ "${EXISTS}" == "true" ]]; then
+            gh release upload "${TAG}" "${OUT}"/* --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release edit "${TAG}" --notes-file "${NOTES}" --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${TAG}" "${OUT}"/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "MR90X AP OpenWrt ${TAG}" \
+              --notes-file "${NOTES}" \
+              --latest
+          fi

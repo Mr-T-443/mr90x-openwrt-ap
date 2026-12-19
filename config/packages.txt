@@ -1,0 +1,17 @@
+# Extra packages baked on top of the default mercusys_mr90x-v1-ubi ImageBuilder profile.
+# (Zero secrets; no invalid kmod-sched-ets package.)
+luci
+luci-app-attendedsysupgrade
+luci-app-commands
+luci-app-ttyd
+luci-app-sqm
+luci-proto-ipv6
+bash
+curl
+openssh-sftp-server
+avahi-dbus-daemon
+avahi-utils
+tc-full
+kmod-sched-core
+kmod-sched-cake
+kmod-ifb

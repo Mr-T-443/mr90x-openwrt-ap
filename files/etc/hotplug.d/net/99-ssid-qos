@@ -1,0 +1,11 @@
+#!/bin/sh
+# Re-apply per-SSID 32mbit/32mbit TBF limits when wireless AP interfaces come up
+case "${INTERFACE:-}" in
+	phy*-ap*)
+		case "${ACTION:-}" in
+			add|register|up)
+				(sleep 2; /usr/sbin/ssid-qos.sh) >/dev/null 2>&1 &
+				;;
+		esac
+		;;
+esac
